@@ -1,0 +1,220 @@
+#!/usr/bin/env bash
+# ditado: fale, e o texto aparece na janela em foco (inclusive no terminal).
+# Transcrição pela API da OpenAI. https://github.com/dutraroberto/ditado-linux
+set -u
+VERSION="1.0.0"
+
+usage() {
+  cat <<EOF
+ditado $VERSION: voz para texto em qualquer janela
+
+Uso: ditado [comando]
+  (sem comando)  aperte uma vez para gravar; de novo para transcrever e colar
+  cancelar       descarta a gravação em andamento
+  chave          grava ou troca a chave da API da OpenAI
+  desinstalar    remove o ditado deste computador
+  versao         mostra a versão
+
+Configuração: ${XDG_CONFIG_HOME:-$HOME/.config}/ditado/env
+EOF
+}
+
+SELF=$(readlink -f "$0")
+SELF_DIR=$(dirname "$SELF")
+if [ -f "$SELF_DIR/lib/tecla.py" ]; then LIB="$SELF_DIR/lib"; else LIB="${XDG_DATA_HOME:-$HOME/.local/share}/ditado"; fi
+CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/ditado"
+CONF="$CONF_DIR/env"
+# shellcheck disable=SC1090
+[ -f "$CONF" ] && . "$CONF"
+
+MODEL="${DITADO_MODEL:-gpt-4o-mini-transcribe}"
+LANGUAGE="${DITADO_LANG:-pt}"
+MAXSEC="${DITADO_MAX:-300}"
+API_URL="${DITADO_API_URL:-https://api.openai.com/v1}"
+
+RUN="${XDG_RUNTIME_DIR:-/tmp/ditado-$UID}/ditado"
+mkdir -p "$RUN" && chmod 700 "$RUN"
+PIDF="$RUN/rec.pid"; WAV="$RUN/audio.wav"; NIDF="$RUN/notify.id"; LOG="$RUN/ditado.log"
+ONDAF="$RUN/onda.pid"; BUSY="$RUN/busy"; LAST="$RUN/last-press"
+
+log() { echo "$(date '+%F %T') [$$] $*" >>"$LOG"; }
+notify() { # texto [ícone]
+  command -v notify-send >/dev/null || return 0
+  local id; id=$(cat "$NIDF" 2>/dev/null); id=${id:-0}
+  notify-send -a Ditado -p -r "$id" -i "${2:-audio-input-microphone}" "Ditado" "$1" >"$NIDF" 2>/dev/null
+}
+sound() { command -v canberra-gtk-play >/dev/null && { canberra-gtk-play -i "$1" >/dev/null 2>&1 & }; }
+alive() { [ -n "${1:-}" ] && kill -0 "$1" 2>/dev/null; }
+
+# ---------------------------------------------------------------------------
+# Área de transferência: Wayland (wl-clipboard) ou X11 (xclip)
+# ---------------------------------------------------------------------------
+if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v wl-copy >/dev/null; then CLIP=wl
+elif [ -n "${DISPLAY:-}" ] && command -v xclip >/dev/null; then CLIP=x
+else CLIP=none; fi
+
+wlsel() { [ "$1" = primary ] && echo --primary; }
+clip_types() { # seleção (clipboard|primary)
+  case $CLIP in
+    wl) timeout 1 wl-paste $(wlsel "$1") --list-types 2>/dev/null ;;
+    x) timeout 1 xclip -selection "$1" -t TARGETS -o 2>/dev/null |
+         grep -vxE 'TARGETS|TIMESTAMP|MULTIPLE|SAVE_TARGETS|DELETE|INSERT_PROPERTY|INSERT_SELECTION' ;;
+  esac
+}
+clip_get() { # seleção tipo  -> stdout
+  case $CLIP in
+    wl) timeout 2 wl-paste $(wlsel "$1") --no-newline --type "$2" 2>/dev/null ;;
+    x) timeout 2 xclip -selection "$1" -t "$2" -o 2>/dev/null ;;
+  esac
+}
+clip_set() { # seleção tipo  <- stdin
+  case $CLIP in
+    wl) wl-copy $(wlsel "$1") --type "$2" ;;
+    x) xclip -selection "$1" -t "$2" -i ;;
+  esac
+}
+clip_text() { # seleção texto
+  case $CLIP in
+    wl) printf '%s' "$2" | wl-copy $(wlsel "$1") ;;
+    x) printf '%s' "$2" | xclip -selection "$1" -t UTF8_STRING -i ;;
+  esac
+}
+clip_clear() { # seleção
+  case $CLIP in
+    wl) wl-copy $(wlsel "$1") --clear ;;
+    x) xclip -selection "$1" -i /dev/null ;;
+  esac
+}
+
+# Guarda o conteúdo atual (texto, imagem ou arquivos copiados) para devolver depois.
+save_sel() { # seleção prefixo
+  local sel=$1 pre=$2 types t
+  rm -f "$pre.data" "$pre.type"
+  types=$(clip_types "$sel") || return 0
+  [ -n "$types" ] || return 0
+  for t in x-special/gnome-copied-files image/png 'text/plain;charset=utf-8' UTF8_STRING text/plain; do
+    grep -qxF "$t" <<<"$types" && break; t=""
+  done
+  [ -n "$t" ] || t=$(head -1 <<<"$types")
+  ( umask 077; clip_get "$sel" "$t" >"$pre.data" ) && printf '%s' "$t" >"$pre.type"
+}
+restore_sel() { # seleção prefixo
+  local sel=$1 pre=$2
+  if [ -f "$pre.type" ]; then clip_set "$sel" "$(cat "$pre.type")" <"$pre.data"; else clip_clear "$sel"; fi
+  rm -f "$pre.data" "$pre.type"
+}
+
+# ---------------------------------------------------------------------------
+# Indicador flutuante (ondas)
+# ---------------------------------------------------------------------------
+onda_start() {
+  [ -n "${DISPLAY:-}" ] || return 0
+  setsid python3 -I "$LIB/onda.py" >>"$LOG" 2>&1 &
+  echo $! >"$ONDAF"
+}
+onda_signal() { local pid; pid=$(cat "$ONDAF" 2>/dev/null); alive "$pid" && kill -"$1" "$pid" 2>/dev/null; }
+onda_stop() { onda_signal TERM; rm -f "$ONDAF"; }
+
+# ---------------------------------------------------------------------------
+# Gravação e transcrição
+# ---------------------------------------------------------------------------
+start() {
+  if [ -z "${OPENAI_API_KEY:-}" ]; then
+    notify "Falta a chave da OpenAI. Rode \"ditado chave\" num terminal." dialog-error; exit 1
+  fi
+  rm -f "$WAV"
+  setsid timeout "$MAXSEC" pw-record --rate 16000 --channels 1 --format s16 "$WAV" >>"$LOG" 2>&1 &
+  echo $! >"$PIDF"
+  log "gravando"
+  onda_start
+  sound message-new-instant
+}
+
+stop_recording() {
+  local pid; pid=$(cat "$PIDF" 2>/dev/null); rm -f "$PIDF"
+  if alive "$pid"; then
+    kill -INT "$pid" 2>/dev/null
+    for _ in $(seq 60); do alive "$pid" || break; sleep 0.05; done
+  fi
+}
+
+finish() {
+  : >"$BUSY"; trap 'rm -f "$BUSY" "$WAV"; onda_stop' EXIT
+  stop_recording
+  onda_signal USR1
+  sound complete
+  local size; size=$(stat -c %s "$WAV" 2>/dev/null || echo 0)
+  log "fim da gravação: ~$((size / 32000)) s"
+  if [ "$size" -lt 16000 ]; then notify "Gravação curta demais, nada colado." dialog-warning; return; fi
+
+  local resp text
+  resp=$(printf 'header = "Authorization: Bearer %s"\n' "$OPENAI_API_KEY" |
+    curl -sS --max-time 90 -K - "$API_URL/audio/transcriptions" \
+      -F file=@"$WAV" -F model="$MODEL" -F language="$LANGUAGE" -F response_format=json 2>>"$LOG")
+  onda_stop
+  text=$(jq -r '.text // empty' <<<"$resp" 2>/dev/null | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+  if [ -z "$text" ]; then
+    local err; err=$(jq -r '.error.message // empty' <<<"$resp" 2>/dev/null)
+    log "erro: ${err:-${resp:0:300}}"
+    notify "Falhou: ${err:-nenhum texto reconhecido}" dialog-error
+    return
+  fi
+  log "transcrito: ${#text} caracteres"
+
+  if [ "$CLIP" = none ]; then
+    notify "Não achei wl-clipboard (Wayland) nem xclip (X11): $text" dialog-error; return
+  fi
+
+  # As duas seleções recebem o texto: Shift+Insert cola a normal em navegadores e apps,
+  # e a primária em terminais (VTE). Depois, o conteúdo anterior volta.
+  save_sel clipboard "$RUN/clip"
+  save_sel primary "$RUN/prim"
+  clip_text clipboard "$text"
+  clip_text primary "$text"
+  sleep 0.1
+  if python3 -I "$LIB/tecla.py" shift+insert 2>>"$LOG"; then
+    log "colado"
+    ( sleep 0.8; restore_sel clipboard "$RUN/clip"; restore_sel primary "$RUN/prim" ) >/dev/null 2>&1 &
+    disown
+  else
+    rm -f "$RUN"/clip.* "$RUN"/prim.*
+    notify "Texto copiado; cole com Ctrl+V. (Sem acesso a /dev/uinput: rode o instalador de novo.)" edit-paste
+  fi
+}
+
+set_key() {
+  local k code
+  read -rsp "Cole a chave da API da OpenAI (sk-...) e aperte Enter: " k; echo
+  k=$(printf '%s' "$k" | tr -d '[:space:]')
+  if [[ "$k" != sk-* || ${#k} -lt 40 ]]; then
+    echo "Isso não parece uma chave da OpenAI (${#k} caracteres). Nada foi gravado."
+    echo "Crie uma em https://platform.openai.com/api-keys e cole com Ctrl+Shift+V."
+    return 1
+  fi
+  echo "Testando a chave..."
+  code=$(printf 'header = "Authorization: Bearer %s"\n' "$k" |
+    curl -s -o /dev/null -w '%{http_code}' --max-time 20 -K - "$API_URL/models")
+  if [ "$code" != 200 ]; then echo "A OpenAI recusou a chave (HTTP $code). Nada foi gravado."; return 1; fi
+  mkdir -p "$CONF_DIR" && chmod 700 "$CONF_DIR"
+  touch "$CONF" && chmod 600 "$CONF"
+  { grep -v '^OPENAI_API_KEY=' "$CONF" 2>/dev/null; printf 'OPENAI_API_KEY=%s\n' "$k"; } >"$CONF.tmp"
+  chmod 600 "$CONF.tmp" && mv "$CONF.tmp" "$CONF"
+  echo "Chave gravada em $CONF (só o seu usuário consegue ler)."
+}
+
+case "${1:-alternar}" in
+  alternar)
+    # Segurar o atalho faz o ambiente gráfico repeti-lo a cada ~30 ms: só vale um aperto a cada
+    # 0,7 s, contando também os ignorados (enquanto a tecla está segurada, nada muda).
+    now=$(date +%s%3N); last=$(cat "$LAST" 2>/dev/null || echo 0); echo "$now" >"$LAST"
+    [ $((now - last)) -lt 700 ] && exit 0
+    # Enquanto transcreve e cola, novos apertos são ignorados.
+    [ -n "$(find "$BUSY" -mmin -2 2>/dev/null)" ] && exit 0
+    if [ -f "$PIDF" ]; then finish; else start; fi ;;
+  cancelar) stop_recording; onda_stop; rm -f "$WAV"; notify "Gravação descartada." process-stop ;;
+  chave) set_key ;;
+  desinstalar) exec bash "$LIB/desinstalar.sh" ;;
+  versao|--version|-v) echo "ditado $VERSION" ;;
+  ajuda|--help|-h) usage ;;
+  *) usage; exit 2 ;;
+esac
