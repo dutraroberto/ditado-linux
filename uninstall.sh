@@ -28,6 +28,7 @@ if command -v gsettings >/dev/null && gsettings list-schemas 2>/dev/null | grep 
   fi
 fi
 
+if [ -f "$LIB/local.sh" ]; then bash "$LIB/local.sh" remover || true; fi
 rm -f "$BIN/ditado"
 rm -rf "$LIB"
 echo "Programa removido."

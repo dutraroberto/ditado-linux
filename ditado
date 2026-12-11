@@ -12,6 +12,9 @@ Uso: ditado [comando]
   (sem comando)  aperte uma vez para gravar; de novo para transcrever e colar
   cancelar       descarta a gravação em andamento
   chave          grava ou troca a chave da API da OpenAI
+  usar openai    transcreve na nuvem da OpenAI (padrão)
+  usar local     transcreve neste computador (placa de vídeo via Vulkan), grátis e offline
+  local status   mostra o serviço de transcrição local (também: local instalar|remover)
   desinstalar    remove o ditado deste computador
   versao         mostra a versão
 
@@ -27,10 +30,12 @@ CONF="$CONF_DIR/env"
 # shellcheck disable=SC1090
 [ -f "$CONF" ] && . "$CONF"
 
+BACKEND="${DITADO_BACKEND:-openai}"
 MODEL="${DITADO_MODEL:-gpt-4o-mini-transcribe}"
 LANGUAGE="${DITADO_LANG:-pt}"
 MAXSEC="${DITADO_MAX:-300}"
-API_URL="${DITADO_API_URL:-https://api.openai.com/v1}"
+LOCAL_URL="http://127.0.0.1:${DITADO_LOCAL_PORTA:-8771}"
+if [ "$BACKEND" = local ]; then API_URL="$LOCAL_URL/v1"; else API_URL="${DITADO_API_URL:-https://api.openai.com/v1}"; fi
 
 RUN="${XDG_RUNTIME_DIR:-/tmp/ditado-$UID}/ditado"
 mkdir -p "$RUN" && chmod 700 "$RUN"
@@ -119,7 +124,7 @@ onda_stop() { onda_signal TERM; rm -f "$ONDAF"; }
 # Gravação e transcrição
 # ---------------------------------------------------------------------------
 start() {
-  if [ -z "${OPENAI_API_KEY:-}" ]; then
+  if [ "$BACKEND" != local ] && [ -z "${OPENAI_API_KEY:-}" ]; then
     notify "Falta a chave da OpenAI. Rode \"ditado chave\" num terminal." dialog-error; exit 1
   fi
   rm -f "$WAV"
@@ -148,13 +153,11 @@ finish() {
   if [ "$size" -lt 16000 ]; then notify "Gravação curta demais, nada colado." dialog-warning; return; fi
 
   local resp text
-  resp=$(printf 'header = "Authorization: Bearer %s"\n' "$OPENAI_API_KEY" |
-    curl -sS --max-time 90 -K - "$API_URL/audio/transcriptions" \
-      -F file=@"$WAV" -F model="$MODEL" -F language="$LANGUAGE" -F response_format=json 2>>"$LOG")
+  resp=$(transcribe)
   onda_stop
   text=$(jq -r '.text // empty' <<<"$resp" 2>/dev/null | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
   if [ -z "$text" ]; then
-    local err; err=$(jq -r '.error.message // empty' <<<"$resp" 2>/dev/null)
+    local err; err=$(jq -r 'if (.error|type)=="object" then .error.message else .error end // empty' <<<"$resp" 2>/dev/null)
     log "erro: ${err:-${resp:0:300}}"
     notify "Falhou: ${err:-nenhum texto reconhecido}" dialog-error
     return
@@ -182,6 +185,49 @@ finish() {
   fi
 }
 
+# Envia o áudio para a OpenAI ou para o serviço local (mesmo formato de API).
+transcribe() {
+  local form=(-F file=@"$WAV" -F language="$LANGUAGE" -F response_format=json)
+  if [ "$BACKEND" = local ]; then
+    if ! curl -fs --max-time 2 "$LOCAL_URL/health" >/dev/null 2>&1; then
+      log "serviço local fora do ar; iniciando"
+      systemctl --user start ditado-local.service 2>>"$LOG"
+      for _ in $(seq 120); do curl -fs --max-time 2 "$LOCAL_URL/health" >/dev/null 2>&1 && break; sleep 0.5; done
+    fi
+    curl -sS --max-time 120 "${form[@]}" "$API_URL/audio/transcriptions" 2>>"$LOG"
+  else
+    printf 'header = "Authorization: Bearer %s"\n' "$OPENAI_API_KEY" |
+      curl -sS --max-time 90 -K - "${form[@]}" -F model="$MODEL" "$API_URL/audio/transcriptions" 2>>"$LOG"
+  fi
+}
+
+# Troca (ou cria) uma linha CHAVE=valor no arquivo de configuração.
+set_conf() {
+  mkdir -p "$CONF_DIR" && chmod 700 "$CONF_DIR"
+  touch "$CONF" && chmod 600 "$CONF"
+  { grep -v "^$1=" "$CONF" 2>/dev/null; printf '%s=%s\n' "$1" "$2"; } >"$CONF.tmp"
+  chmod 600 "$CONF.tmp" && mv "$CONF.tmp" "$CONF"
+}
+
+use_backend() {
+  case "${1:-}" in
+    local)
+      if [ ! -x "$LIB/bin/whisper-server" ] || [ ! -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/ditado-local.service" ]; then
+        bash "$LIB/local.sh" instalar || return 1
+      fi
+      set_conf DITADO_BACKEND local
+      echo "Pronto: a transcrição agora roda neste computador." ;;
+    openai)
+      set_conf DITADO_BACKEND openai
+      grep -q '^OPENAI_API_KEY=sk-' "$CONF" 2>/dev/null || set_key || return 1
+      echo "Pronto: a transcrição agora usa a OpenAI."
+      if systemctl --user is-active -q ditado-local.service 2>/dev/null; then
+        echo "O serviço local continua ligado (usa memória da placa de vídeo). Para desligar: ditado local remover"
+      fi ;;
+    *) echo "uso: ditado usar openai|local"; return 2 ;;
+  esac
+}
+
 set_key() {
   local k code
   read -rsp "Cole a chave da API da OpenAI (sk-...) e aperte Enter: " k; echo
@@ -195,10 +241,7 @@ set_key() {
   code=$(printf 'header = "Authorization: Bearer %s"\n' "$k" |
     curl -s -o /dev/null -w '%{http_code}' --max-time 20 -K - "$API_URL/models")
   if [ "$code" != 200 ]; then echo "A OpenAI recusou a chave (HTTP $code). Nada foi gravado."; return 1; fi
-  mkdir -p "$CONF_DIR" && chmod 700 "$CONF_DIR"
-  touch "$CONF" && chmod 600 "$CONF"
-  { grep -v '^OPENAI_API_KEY=' "$CONF" 2>/dev/null; printf 'OPENAI_API_KEY=%s\n' "$k"; } >"$CONF.tmp"
-  chmod 600 "$CONF.tmp" && mv "$CONF.tmp" "$CONF"
+  set_conf OPENAI_API_KEY "$k"
   echo "Chave gravada em $CONF (só o seu usuário consegue ler)."
 }
 
@@ -213,6 +256,8 @@ case "${1:-alternar}" in
     if [ -f "$PIDF" ]; then finish; else start; fi ;;
   cancelar) stop_recording; onda_stop; rm -f "$WAV"; notify "Gravação descartada." process-stop ;;
   chave) set_key ;;
+  usar) use_backend "${2:-}" ;;
+  local) exec bash "$LIB/local.sh" "${2:-status}" ;;
   desinstalar) exec bash "$LIB/desinstalar.sh" ;;
   versao|--version|-v) echo "ditado $VERSION" ;;
   ajuda|--help|-h) usage ;;

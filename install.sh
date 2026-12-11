@@ -123,14 +123,38 @@ mkdir -p "$BIN" "$LIB" "$CONF_DIR"
 chmod 700 "$CONF_DIR"
 install -m 755 "$SRC/ditado" "$BIN/ditado"
 install -m 644 "$SRC/lib/tecla.py" "$SRC/lib/onda.py" "$LIB/"
+install -m 755 "$SRC/lib/local.sh" "$LIB/local.sh"
 install -m 755 "$SRC/uninstall.sh" "$LIB/desinstalar.sh"
 ok "Instalado em $BIN/ditado"
 case ":$PATH:" in *":$BIN:"*) ;; *) warn "$BIN não está no seu PATH; o atalho funciona, mas no terminal use $BIN/ditado" ;; esac
 
 # ---------------------------------------------------------------------------
-# 5. Chave da OpenAI (fica só neste computador)
+# 5. Onde transcrever: OpenAI (nuvem) ou local (placa de vídeo / processador)
 # ---------------------------------------------------------------------------
-if grep -q '^OPENAI_API_KEY=sk-' "$CONF_DIR/env" 2>/dev/null; then
+BACKEND="${DITADO_BACKEND:-$(sed -n 's/^DITADO_BACKEND=//p' "$CONF_DIR/env" 2>/dev/null | tail -1)}"
+if [ -z "$BACKEND" ] && has_tty; then
+  echo
+  bold "Onde a sua voz vai ser transcrita?"
+  echo "  1) OpenAI (nuvem): rápido em qualquer computador, ~US\$ 0,003 por minuto, precisa de chave"
+  echo "  2) Local: no seu computador, pela placa de vídeo (Vulkan) ou pelo processador;"
+  echo "     grátis e offline, baixa ~550 MB e compila o whisper.cpp (alguns minutos)"
+  read -rp "Escolha [1/2] (1): " r </dev/tty || r=1
+  [ "${r:-1}" = 2 ] && BACKEND=local || BACKEND=openai
+fi
+BACKEND="${BACKEND:-openai}"
+
+if [ "$BACKEND" = local ]; then
+  TTY_IN=/dev/null; has_tty && TTY_IN=/dev/tty
+  if "$BIN/ditado" usar local <"$TTY_IN"; then ok "Transcrição local ativada"
+  else warn "O motor local não foi instalado. Tente depois com: ditado usar local"; BACKEND=openai; fi
+fi
+
+# ---------------------------------------------------------------------------
+# 6. Chave da OpenAI (fica só neste computador)
+# ---------------------------------------------------------------------------
+if [ "$BACKEND" = local ]; then
+  ok "Modo local: não precisa de chave da OpenAI"
+elif grep -q '^OPENAI_API_KEY=sk-' "$CONF_DIR/env" 2>/dev/null; then
   ok "Chave da OpenAI já configurada"
 elif has_tty; then
   say "Agora a chave da API da OpenAI (crie uma em https://platform.openai.com/api-keys)."
@@ -140,7 +164,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 6. Atalho de teclado
+# 7. Atalho de teclado
 # ---------------------------------------------------------------------------
 MK=org.gnome.settings-daemon.plugins.media-keys
 KPATH=/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/ditado/
@@ -176,4 +200,4 @@ fi
 
 echo
 bold "Pronto! Aperte $ATALHO, fale, e aperte $ATALHO de novo para colar o texto."
-echo "Comandos: ditado cancelar | ditado chave | ditado desinstalar"
+echo "Comandos: ditado cancelar | ditado usar local | ditado usar openai | ditado chave | ditado desinstalar"
